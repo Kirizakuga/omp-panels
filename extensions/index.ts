@@ -9,8 +9,9 @@ import type { Frame, Palette } from "./sidebar";
 
 const DIR = join(tmpdir(), "omp-panels");
 const SIDEBAR = fileURLToPath(new URL("./sidebar.ts", import.meta.url));
-// Share of the window the sidebar pane takes.
-const PANE_SIZE = "0.3";
+// Share of omp's pane the sidebar takes unless `/panels` names a size.
+const DEFAULT_PANE_PERCENT = 30;
+const USAGE = "Usage: /panels [-v | -h] [size%], e.g. /panels -h 40";
 const WRITE_DELAY_MS = 80;
 // Windows Terminal focuses a new pane; hand focus back to omp once it exists.
 const REFOCUS_DELAY_MS = 400;
@@ -32,6 +33,7 @@ function launch(args: string[], ctx: ExtensionContext) {
 export default function extension(pi: ExtensionAPI) {
 	let panels = new Panels();
 	let open: { state: string; theme: Palette } | undefined;
+	let opened = 0;
 	let timer: NodeJS.Timeout | undefined;
 
 	function write(closed = false) {
@@ -89,11 +91,23 @@ export default function extension(pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("panels", {
-		description: "Toggle the Thinking, Summary and Tools sidebar",
-		handler: async (_args, ctx) => {
+		description: "Toggle the Thinking, Summary and Tools sidebar: -v beside omp (default), -h below, optional size%",
+		handler: async (args, ctx) => {
 			if (ctx.mode !== "tui" || !ctx.hasUI || ctx.agent.kind === "sub") return;
+			let below = false;
+			let percent = DEFAULT_PANE_PERCENT;
+			const tokens = args.trim().split(/\s+/).filter(Boolean);
+			for (const token of tokens) {
+				if (token === "-h" || token === "-v") below = token === "-h";
+				else if (/^\d+%?$/.test(token) && Number.parseInt(token) >= 10 && Number.parseInt(token) <= 90) percent = Number.parseInt(token);
+				else return ctx.ui.notify(USAGE, "error");
+			}
 			// The sidebar deletes its state file when it exits, also when its pane is closed by hand.
-			if (open && existsSync(open.state)) return close();
+			if (open && existsSync(open.state)) {
+				close();
+				// Plain /panels closes; with options it reopens the sidebar where they say.
+				if (!tokens.length) return;
+			}
 			if (!process.env.WT_SESSION) {
 				ctx.ui.notify("Panels: the sidebar needs Windows Terminal.", "error");
 				return;
@@ -101,11 +115,12 @@ export default function extension(pi: ExtensionAPI) {
 			mkdirSync(DIR, { recursive: true });
 			const launcher = join(DIR, "sidebar.cmd");
 			writeFileSync(launcher, `@echo off\r\nset BUN_BE_BUN=1\r\n"${process.execPath}" "${SIDEBAR}" %1\r\n`);
-			open = { state: join(DIR, `${process.pid}.json`), theme: palette(ctx.ui.theme) };
+			// A fresh file per opening, so a closing sidebar never deletes the next one's state.
+			open = { state: join(DIR, `${process.pid}-${++opened}.json`), theme: palette(ctx.ui.theme) };
 			load(ctx);
 			write();
-			launch(["-w", "0", "split-pane", "-V", "-s", PANE_SIZE, "--title", "omp-panels", "cmd", "/c", launcher, open.state], ctx);
-			setTimeout(() => launch(["-w", "0", "move-focus", "left"], ctx), REFOCUS_DELAY_MS);
+			launch(["-w", "0", "split-pane", below ? "-H" : "-V", "-s", String(percent / 100), "--title", "omp-panels", "cmd", "/c", launcher, open.state], ctx);
+			setTimeout(() => launch(["-w", "0", "move-focus", below ? "up" : "left"], ctx), REFOCUS_DELAY_MS);
 		},
 	});
 }

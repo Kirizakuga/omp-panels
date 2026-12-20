@@ -1,6 +1,6 @@
 /**
- * The sidebar: a separate process in a Windows Terminal pane beside omp. It redraws whenever the
- * extension rewrites the state file and exits when the extension closes it or omp goes away.
+ * The sidebar: a separate process in a Windows Terminal pane beside or below omp. It redraws whenever
+ * the extension rewrites the state file and exits when the extension closes it or omp goes away.
  * Run as `BUN_BE_BUN=1 omp sidebar.ts <state.json>`.
  */
 import { readFileSync, rmSync, statSync } from "node:fs";
@@ -23,14 +23,92 @@ export interface Frame extends Snapshot {
 }
 
 export type Tab = "thinking" | "summary";
+export type Region = "reasoning" | "tools";
 type Span = [text: string, style: string];
+type Rect = { x: number; y: number; w: number; h: number };
+
+/** Where the two regions sit; `columns` puts them side by side, as in a wide pane below omp. */
+export interface Layout {
+	columns: boolean;
+	reasoning: Rect;
+	tools: Rect;
+}
 
 const RESET = "\x1b[0m";
 const BOLD = "\x1b[1m";
 const TOOL_BODY_ROWS = 4;
 const POLL_MS = 100;
 const OWNER_CHECK_MS = 1_000;
+const WHEEL_ROWS = 3;
+const SPLIT_STEP = 0.05;
+export const DEFAULT_SPLIT = 0.45;
+const MIN_REASONING_ROWS = 5;
+const MIN_TOOL_ROWS = 3;
+const MIN_COLUMN = 24;
+// Title columns inside the reasoning box: "╭─ Thinking · Summary".
+const SUMMARY_TAB_COLUMN = 13;
 const segmenter = new Intl.Segmenter();
+
+const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
+
+/** A scroll position that follows one end of its content until moved away from it. */
+export class Scroll {
+	#top: number | undefined;
+	constructor(readonly anchor: "start" | "end") {}
+
+	window(total: number, rows: number): number {
+		const last = Math.max(0, total - rows);
+		return this.#top === undefined ? (this.anchor === "end" ? last : 0) : Math.min(this.#top, last);
+	}
+
+	move(delta: number, total: number, rows: number) {
+		const last = Math.max(0, total - rows);
+		const next = clamp(this.window(total, rows) + delta, 0, last);
+		this.#top = next === (this.anchor === "end" ? last : 0) ? undefined : next;
+	}
+
+	reset() {
+		this.#top = undefined;
+	}
+}
+
+/** What the user controls in the sidebar; `render` records the layout and viewports mouse and keys act on. */
+export interface View {
+	tab: Tab;
+	split: number;
+	focus: Region;
+	dragging: boolean;
+	scroll: { thinking: Scroll; summary: Scroll; tools: Scroll };
+	viewport: Record<Region, { total: number; rows: number }>;
+	layout?: Layout;
+}
+
+export function createView(): View {
+	return {
+		tab: "thinking", split: DEFAULT_SPLIT, focus: "tools", dragging: false,
+		scroll: { thinking: new Scroll("end"), summary: new Scroll("start"), tools: new Scroll("end") },
+		viewport: { reasoning: { total: 0, rows: 0 }, tools: { total: 0, rows: 0 } },
+	};
+}
+
+function scrollOf(view: View, region: Region): Scroll {
+	return region === "tools" ? view.scroll.tools : view.scroll[view.tab];
+}
+
+export function scroll(view: View, region: Region, delta: number) {
+	const { total, rows } = view.viewport[region];
+	scrollOf(view, region).move(delta, total, rows);
+}
+
+export function layout(width: number, height: number, split: number): Layout {
+	const columns = width >= height * 3 && width >= MIN_COLUMN * 2;
+	if (columns) {
+		const w = clamp(Math.round(width * split), MIN_COLUMN, width - MIN_COLUMN);
+		return { columns, reasoning: { x: 0, y: 0, w, h: height }, tools: { x: w, y: 0, w: width - w, h: height } };
+	}
+	const h = clamp(Math.round(height * split), MIN_REASONING_ROWS, height - MIN_TOOL_ROWS);
+	return { columns, reasoning: { x: 0, y: 0, w: width, h }, tools: { x: 0, y: h, w: width, h: height - h } };
+}
 
 function truncate(text: string, width: number): string {
 	let out = "";
@@ -90,45 +168,49 @@ function spans(parts: Span[], width: number): { text: string; cells: number } {
 	return { text, cells };
 }
 
-/** A rounded card: `head` in the top edge, one styled line per body row. */
-function card(theme: Palette, head: Span[], body: Span[], width: number, border: string): string[] {
+/** A rounded card: `head` in the top edge, `foot` in the bottom edge, one styled line per body row. */
+function card(theme: Palette, head: Span[], body: Span[], width: number, border: string, foot: Span[] = []): string[] {
 	const glyph = theme.box;
 	const inner = width - 4;
-	const title = spans(head, Math.max(0, width - 6));
-	const fill = glyph.horizontal.repeat(Math.max(0, width - 5 - title.cells));
+	const edge = (parts: Span[], left: string, right: string) => {
+		if (!parts.length) return border + left + glyph.horizontal.repeat(width - 2) + right + RESET;
+		const label = spans(parts, Math.max(0, width - 6));
+		const fill = glyph.horizontal.repeat(Math.max(0, width - 5 - label.cells));
+		return `${border}${left}${glyph.horizontal}${RESET} ${label.text} ${border}${fill}${right}${RESET}`;
+	};
 	const side = border + glyph.vertical + RESET;
 	return [
-		`${border}${glyph.topLeft}${glyph.horizontal}${RESET} ${title.text} ${border}${fill}${glyph.topRight}${RESET}`,
+		edge(head, glyph.topLeft, glyph.topRight),
 		...body.map(([line, style]) => {
 			const cut = truncate(line, inner);
 			return `${side} ${style}${cut}${RESET}${" ".repeat(inner - Bun.stringWidth(cut))} ${side}`;
 		}),
-		border + glyph.bottomLeft + glyph.horizontal.repeat(width - 2) + glyph.bottomRight + RESET,
+		edge(foot, glyph.bottomLeft, glyph.bottomRight),
 	];
 }
 
-function reasoning(frame: Frame, tab: Tab, width: number, rows: number): string[] {
+function reasoning(frame: Frame, view: View, width: number, height: number): string[] {
 	const theme = frame.theme;
 	const inner = width - 4;
-	const body = rows - 2;
+	const body = height - 2;
 	const head: Span[] = [
-		["Thinking", tab === "thinking" ? theme.accent + BOLD : theme.muted],
+		["Thinking", view.tab === "thinking" ? theme.accent + BOLD : theme.muted],
 		[" · ", theme.dim],
-		["Summary", tab === "summary" ? theme.accent + BOLD : theme.muted],
+		["Summary", view.tab === "summary" ? theme.accent + BOLD : theme.muted],
 	];
-	let lines: Span[];
-	if (tab === "thinking") {
-		const status: Span[] = frame.status ? [[frame.status, theme.muted]] : [];
-		const thought = frame.thinking ? wrap(frame.thinking, inner).map((line): Span => [line, ""]) : [["No thinking yet.", theme.muted] as Span];
-		lines = [...thought.slice(-Math.max(0, body - status.length)), ...status];
-	} else {
-		const summary = frame.summary ? wrap(frame.summary, inner) : [];
-		lines = summary.length
-			? summary.slice(0, body).map((line, i): Span => [i === body - 1 && summary.length > body ? `${truncate(line, inner - 1)}…` : line, ""])
-			: [["The final answer shows here when a turn finishes.", theme.muted]];
-	}
+	const text = view.tab === "thinking" ? frame.thinking : frame.summary;
+	const content: Span[] = text
+		? wrap(text, inner).map((line): Span => [line, ""])
+		: [[view.tab === "thinking" ? "No thinking yet." : "The final answer shows here when a turn finishes.", theme.muted]];
+	// The status stays in view below the scrolled thinking.
+	const status: Span[] = view.tab === "thinking" && frame.status ? [[frame.status, theme.muted]] : [];
+	const rows = Math.max(0, body - status.length);
+	view.viewport.reasoning = { total: content.length, rows };
+	const start = scrollOf(view, "reasoning").window(content.length, rows);
+	const lines = [...content.slice(start, start + rows), ...status];
 	while (lines.length < body) lines.push(["", ""]);
-	return card(theme, head, lines, width, frame.working ? theme.accent : theme.dim);
+	const foot: Span[] = content.length > rows ? [[`${start + 1}–${Math.min(start + rows, content.length)} of ${content.length}`, theme.muted]] : [];
+	return card(theme, head, lines, width, frame.working ? theme.accent : theme.dim, foot);
 }
 
 const stateColor = (theme: Palette, state: Tool["state"]) =>
@@ -144,35 +226,85 @@ function toolCard(theme: Palette, tool: Tool, width: number): string[] {
 	return card(theme, head, body, width, tool.state === "Running" ? theme.accent : tool.state === "Failed" ? theme.error : theme.dim);
 }
 
-/** The whole sidebar at `width`×`height`: reasoning tabs on top, the newest tool cards below. */
-export function render(frame: Frame, tab: Tab, width: number, height: number): string[] {
+function tools(frame: Frame, view: View, width: number, height: number): string[] {
+	const theme = frame.theme;
+	const lines = frame.tools.flatMap(tool => toolCard(theme, tool, width));
+	if (!lines.length) lines.push(`${theme.muted} No tool calls yet.${RESET}`);
+	view.viewport.tools = { total: lines.length, rows: height };
+	const start = view.scroll.tools.window(lines.length, height);
+	const shown = lines.slice(start, start + height);
+	const below = lines.length - start - height;
+	if (below > 0) shown[height - 1] = `${theme.muted}${truncate(` ↓ ${below} more lines · End`, width)}${RESET}`;
+	while (shown.length < height) shown.push("");
+	return shown;
+}
+
+/** The whole sidebar at `width`×`height`: the reasoning tabs and the tool cards, stacked or side by side. */
+export function render(frame: Frame, view: View, width: number, height: number): string[] {
 	if (width < 20 || height < 8) return [truncate("Too small", width)];
-	const top = Math.max(6, Math.floor(height * 0.45));
-	const rows = reasoning(frame, tab, width, top);
-	const room = height - top;
-	const cards: string[] = [];
-	for (let i = frame.tools.length - 1; i >= 0 && cards.length < room; i--) cards.unshift(...toolCard(frame.theme, frame.tools[i]!, width));
-	rows.push(...(frame.tools.length ? cards.slice(-room) : [`${frame.theme.muted} No tool calls yet.${RESET}`]));
-	while (rows.length < height) rows.push("");
-	return rows;
+	const place = layout(width, height, view.split);
+	view.layout = place;
+	const top = reasoning(frame, view, place.reasoning.w, place.reasoning.h);
+	const rest = tools(frame, view, place.tools.w, place.tools.h);
+	return place.columns ? top.map((row, i) => row + rest[i]) : [...top, ...rest];
+}
+
+/**
+ * Applies one SGR mouse report (1-based `x`, `y`): the wheel scrolls the region under it, a press on the
+ * boundary between the regions starts a resize that drags follow, a press on a tab title picks that tab.
+ * Returns whether the view changed and `true` for `picked` when the user chose a tab.
+ */
+export function mouse(view: View, button: number, x: number, y: number, press: boolean, width: number, height: number): { changed: boolean; picked: boolean } {
+	const place = view.layout;
+	if (!place) return { changed: false, picked: false };
+	const col = x - 1;
+	const row = y - 1;
+	const region: Region = col >= place.tools.x && row >= place.tools.y ? "tools" : "reasoning";
+	const along = place.columns ? col : row;
+	const boundary = place.columns ? place.reasoning.w : place.reasoning.h;
+	if (button & 64) {
+		view.focus = region;
+		scroll(view, region, button & 1 ? WHEEL_ROWS : -WHEEL_ROWS);
+		return { changed: true, picked: false };
+	}
+	if (!press) {
+		const was = view.dragging;
+		view.dragging = false;
+		return { changed: was, picked: false };
+	}
+	if (button === 32 && view.dragging) {
+		view.split = (along + 1) / (place.columns ? width : height);
+		return { changed: true, picked: false };
+	}
+	if (button !== 0) return { changed: false, picked: false };
+	view.focus = region;
+	if (along === boundary - 1 || along === boundary) {
+		view.dragging = true;
+		return { changed: true, picked: false };
+	}
+	if (region === "reasoning" && row === 0 && col >= 3 && col <= SUMMARY_TAB_COLUMN + 8) {
+		view.tab = col < SUMMARY_TAB_COLUMN ? "thinking" : "summary";
+		return { changed: true, picked: true };
+	}
+	return { changed: true, picked: false };
 }
 
 if (import.meta.main) {
 	const path = process.argv[2]!;
 	const out = process.stdout;
+	const view = createView();
 	let frame: Frame | undefined;
 	let mtime = 0;
-	let tab: Tab = "thinking";
 	let manual = false;
 	let working: boolean | undefined;
 
 	const exit = () => {
-		out.write("\x1b[?25h\x1b[?1049l");
+		out.write("\x1b[?1002l\x1b[?1006l\x1b[?25h\x1b[?1049l");
 		rmSync(path, { force: true });
 		process.exit(0);
 	};
 	const draw = () => {
-		if (frame) out.write(`\x1b[H${render(frame, tab, out.columns, out.rows).map(line => `${line}\x1b[K`).join("\r\n")}\x1b[J`);
+		if (frame) out.write(`\x1b[H${render(frame, view, out.columns, out.rows).map(line => `${line}\x1b[K`).join("\r\n")}\x1b[J`);
 	};
 	const poll = () => {
 		let changed: number;
@@ -191,25 +323,53 @@ if (import.meta.main) {
 		mtime = changed;
 		if (next.closed) return exit();
 		// Follow the turn: Thinking while it runs, Summary once it ends, until the user picks a tab.
-		if (next.working !== working) manual = false;
+		if (next.working !== working) {
+			manual = false;
+			for (const position of Object.values(view.scroll)) position.reset();
+		}
 		working = next.working;
-		if (!manual) tab = next.working || !next.summary ? "thinking" : "summary";
+		if (!manual) view.tab = next.working || !next.summary ? "thinking" : "summary";
 		frame = next;
 		draw();
 	};
+	const page = () => Math.max(1, view.viewport[view.focus].rows - 1);
+	const keys: Record<string, () => void> = {
+		"\x1b[A": () => scroll(view, view.focus, -1),
+		"\x1b[B": () => scroll(view, view.focus, 1),
+		"\x1b[5~": () => scroll(view, view.focus, -page()),
+		"\x1b[6~": () => scroll(view, view.focus, page()),
+		"\x1b[H": () => scroll(view, view.focus, -Infinity),
+		"\x1b[1~": () => scroll(view, view.focus, -Infinity),
+		"\x1b[F": () => scroll(view, view.focus, Infinity),
+		"\x1b[4~": () => scroll(view, view.focus, Infinity),
+		"\x1b[Z": () => (view.focus = view.focus === "tools" ? "reasoning" : "tools"),
+		"[": () => (view.split = clamp(view.split - SPLIT_STEP, 0.15, 0.85)),
+		"]": () => (view.split = clamp(view.split + SPLIT_STEP, 0.15, 0.85)),
+		"0": () => (view.split = DEFAULT_SPLIT),
+		"\t": () => ((view.tab = view.tab === "thinking" ? "summary" : "thinking"), (manual = true)),
+		"1": () => ((view.tab = "thinking"), (manual = true)),
+		"2": () => ((view.tab = "summary"), (manual = true)),
+		q: exit,
+		"\x03": exit,
+	};
 
-	out.write("\x1b[?1049h\x1b[?25l");
+	out.write("\x1b[?1049h\x1b[?25l\x1b[?1002h\x1b[?1006h");
 	process.title = "omp-panels";
 	process.stdin.setRawMode(true);
 	process.stdin.resume();
 	process.stdin.on("data", (data: Buffer) => {
-		const key = data.toString();
-		if (key === "q" || key === "\x03") exit();
-		if (key === "\t" || key === "1" || key === "2") {
-			tab = key === "1" ? "thinking" : key === "2" ? "summary" : tab === "thinking" ? "summary" : "thinking";
-			manual = true;
-			draw();
+		let changed = false;
+		for (const [token, button, x, y, kind] of data.toString().matchAll(/\x1b\[<(\d+);(\d+);(\d+)([Mm])|\x1b\[[0-9;]*[A-Za-z~]|[\s\S]/g)) {
+			if (button !== undefined) {
+				const result = mouse(view, Number(button), Number(x), Number(y), kind === "M", out.columns, out.rows);
+				if (result.picked) manual = true;
+				changed ||= result.changed;
+			} else if (keys[token]) {
+				keys[token]();
+				changed = true;
+			}
 		}
+		if (changed) draw();
 	});
 	out.on("resize", draw);
 	setInterval(poll, POLL_MS);

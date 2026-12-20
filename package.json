@@ -1,18 +1,16 @@
 {
   "name": "omp-panels",
   "version": "0.1.0",
-  "description": "A Reasoning and Tools panel above the Oh My Pi composer.",
+  "description": "A Thinking, Summary and Tools sidebar for Oh My Pi in Windows Terminal.",
   "type": "module",
   "keywords": ["oh-my-pi", "omp", "omp-plugin"],
   "files": ["extensions"],
   "scripts": { "test": "bun test" },
   "peerDependencies": {
-    "@oh-my-pi/pi-coding-agent": ">=19.8.0 <20.0.0",
-    "@oh-my-pi/pi-tui": ">=19.8.0 <20.0.0"
+    "@oh-my-pi/pi-coding-agent": ">=19.8.0 <20.0.0"
   },
   "peerDependenciesMeta": {
-    "@oh-my-pi/pi-coding-agent": { "optional": true },
-    "@oh-my-pi/pi-tui": { "optional": true }
+    "@oh-my-pi/pi-coding-agent": { "optional": true }
   },
   "omp": {
     "extensions": ["./extensions/index.ts"]

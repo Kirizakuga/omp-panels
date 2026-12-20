@@ -1,32 +1,69 @@
-import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { signal } from "@oh-my-pi/pi-tui";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { ExtensionAPI, ExtensionContext, ExtensionTheme } from "@oh-my-pi/pi-coding-agent";
 import { Panels } from "./panels";
-import { panelView } from "./view";
+import type { Frame, Palette } from "./sidebar";
 
-const WIDGET = "omp-panels";
+const DIR = join(tmpdir(), "omp-panels");
+const SIDEBAR = fileURLToPath(new URL("./sidebar.ts", import.meta.url));
+// Share of the window the sidebar pane takes.
+const PANE_SIZE = "0.3";
+const WRITE_DELAY_MS = 80;
+// Windows Terminal focuses a new pane; hand focus back to omp once it exists.
+const REFOCUS_DELAY_MS = 400;
+
+function palette(theme: ExtensionTheme): Palette {
+	const sgr = (color: string) => (theme.has(color) ? theme.fgSgr(color) : "");
+	return {
+		accent: sgr("accent"), muted: sgr("muted"), dim: sgr("dim"), success: sgr("success"), error: sgr("error"),
+		box: theme.symbols.box,
+	};
+}
+
+function launch(args: string[], ctx: ExtensionContext) {
+	spawn("wt.exe", args, { detached: true, stdio: "ignore" })
+		.on("error", error => ctx.ui.notify(`Panels: could not run Windows Terminal: ${error.message}`, "error"))
+		.unref();
+}
 
 export default function extension(pi: ExtensionAPI) {
-	let enabled = false;
 	let panels = new Panels();
-	// The dock repaints whenever this changes; the view reads it inside paint.
-	const revision = signal(0);
-	const refresh = () => revision.set(revision.peek() + 1);
+	let open: { state: string; theme: Palette } | undefined;
+	let timer: NodeJS.Timeout | undefined;
 
-	function update(ctx: ExtensionContext, apply: (panels: Panels) => void) {
-		if (!enabled || ctx.agent.kind === "sub") return;
-		apply(panels);
-		refresh();
+	function write(closed = false) {
+		if (!open) return;
+		const frame: Frame = { owner: process.pid, closed, theme: open.theme, ...panels.snapshot() };
+		writeFileSync(open.state, JSON.stringify(frame));
 	}
 
-	/** Rebuild from the session branch and (re)mount the dock; the host drops widgets on /new and /resume. */
-	function show(ctx: ExtensionContext) {
+	function update(ctx: ExtensionContext, apply: (panels: Panels) => void) {
+		if (!open || ctx.agent.kind === "sub") return;
+		apply(panels);
+		timer ??= setTimeout(() => {
+			timer = undefined;
+			write();
+		}, WRITE_DELAY_MS);
+	}
+
+	/** Rebuilds the panels from the session branch, as after /resume or a branch switch. */
+	function load(ctx: ExtensionContext) {
 		panels = new Panels();
 		for (const entry of ctx.sessionManager.getBranch()) {
 			if (entry.type === "message") panels.message(entry.message, true);
 		}
-		if (!ctx.isIdle()) panels.start();
-		refresh();
-		ctx.ui.setWidget(WIDGET, (_ui, theme) => panelView(theme, () => (revision(), panels)), { placement: "aboveEditor" });
+		if (ctx.isIdle()) panels.end();
+		else panels.start();
+	}
+
+	function close() {
+		clearTimeout(timer);
+		timer = undefined;
+		write(true);
+		open = undefined;
 	}
 
 	pi.on("message_start", ({ message }, ctx) => update(ctx, p => p.message(message, false)));
@@ -38,21 +75,37 @@ export default function extension(pi: ExtensionAPI) {
 	pi.on("tool_execution_update", (event, ctx) => update(ctx, p => p.toolUpdate(event)));
 	pi.on("tool_execution_end", (event, ctx) => update(ctx, p => p.toolEnd(event)));
 
-	const remount = (_event: unknown, ctx: ExtensionContext) => {
-		if (enabled && ctx.agent.kind !== "sub") show(ctx);
+	const reload = (_event: unknown, ctx: ExtensionContext) => {
+		if (!open || ctx.agent.kind === "sub") return;
+		load(ctx);
+		write();
 	};
-	pi.on("session_switch", remount);
-	pi.on("session_clear", remount);
-	pi.on("session_branch", remount);
-	pi.on("session_tree", remount);
+	pi.on("session_switch", reload);
+	pi.on("session_clear", reload);
+	pi.on("session_branch", reload);
+	pi.on("session_tree", reload);
+	pi.on("session_shutdown", () => {
+		if (open) close();
+	});
 
 	pi.registerCommand("panels", {
-		description: "Toggle the Reasoning and Tools panel above the composer",
+		description: "Toggle the Thinking, Summary and Tools sidebar",
 		handler: async (_args, ctx) => {
 			if (ctx.mode !== "tui" || !ctx.hasUI || ctx.agent.kind === "sub") return;
-			enabled = !enabled;
-			if (enabled) show(ctx);
-			else ctx.ui.setWidget(WIDGET, undefined);
+			// The sidebar deletes its state file when it exits, also when its pane is closed by hand.
+			if (open && existsSync(open.state)) return close();
+			if (!process.env.WT_SESSION) {
+				ctx.ui.notify("Panels: the sidebar needs Windows Terminal.", "error");
+				return;
+			}
+			mkdirSync(DIR, { recursive: true });
+			const launcher = join(DIR, "sidebar.cmd");
+			writeFileSync(launcher, `@echo off\r\nset BUN_BE_BUN=1\r\n"${process.execPath}" "${SIDEBAR}" %1\r\n`);
+			open = { state: join(DIR, `${process.pid}.json`), theme: palette(ctx.ui.theme) };
+			load(ctx);
+			write();
+			launch(["-w", "0", "split-pane", "-V", "-s", PANE_SIZE, "--title", "omp-panels", "cmd", "/c", launcher, open.state], ctx);
+			setTimeout(() => launch(["-w", "0", "move-focus", "left"], ctx), REFOCUS_DELAY_MS);
 		},
 	});
 }

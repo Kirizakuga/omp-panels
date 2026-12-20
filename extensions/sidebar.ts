@@ -27,10 +27,14 @@ export type Region = (typeof REGIONS)[number];
 type Span = [text: string, style: string];
 type Rect = { x: number; y: number; w: number; h: number };
 
-/** Where the regions sit, in REGIONS order; `columns` puts them side by side, as in a wide pane below omp. */
+/**
+ * Where the regions sit, in REGIONS order; `columns` puts them side by side, as in a wide pane below omp.
+ * `dividers` are the rows (or columns) of the lines between them, which also drag to resize.
+ */
 export interface Layout {
 	columns: boolean;
 	rects: Record<Region, Rect>;
+	dividers: [number, number];
 }
 
 const RESET = "\x1b[0m";
@@ -101,14 +105,19 @@ export function resize(view: View, delta: number) {
 }
 
 export function layout(width: number, height: number, sizes: [number, number]): Layout {
-	const columns = width >= height * 3 && width >= MIN_COLUMN * 3;
-	const total = columns ? width : height;
+	const columns = width >= height * 3 && width >= MIN_COLUMN * 3 + 2;
+	// Two cells go to the dividers.
+	const room = (columns ? width : height) - 2;
 	const min = columns ? MIN_COLUMN : MIN_BOX_ROWS;
-	const a = clamp(Math.round(total * sizes[0]), min, total - 2 * min);
-	const b = clamp(Math.round(total * sizes[1]), min, total - a - min);
+	const a = clamp(Math.round(room * sizes[0]), min, room - 2 * min);
+	const b = clamp(Math.round(room * sizes[1]), min, room - a - min);
 	const rect = (offset: number, length: number): Rect =>
 		columns ? { x: offset, y: 0, w: length, h: height } : { x: 0, y: offset, w: width, h: length };
-	return { columns, rects: { thinking: rect(0, a), summary: rect(a, b), tools: rect(a + b, total - a - b) } };
+	return {
+		columns,
+		rects: { thinking: rect(0, a), summary: rect(a + 1, b), tools: rect(a + b + 2, room - a - b) },
+		dividers: [a, a + b + 1],
+	};
 }
 
 function truncate(text: string, width: number): string {
@@ -269,14 +278,24 @@ function tools(frame: Frame, view: View, rect: Rect): string[] {
 	return shown;
 }
 
-/** The whole sidebar at `width`×`height`: Thinking, Summary and Tools, stacked or side by side. */
+/** A divider line; the one above the tools names them, since the tool cards have no box of their own. */
+function divider(frame: Frame, view: View, index: 0 | 1, width: number): string {
+	const color = view.dragging === index ? frame.theme.accent : frame.theme.dim;
+	if (index === 0) return color + "━".repeat(width) + RESET;
+	const label = " Tools ";
+	return `${color}━━${RESET}${BOLD}${label}${RESET}${color}${"━".repeat(Math.max(0, width - 2 - label.length))}${RESET}`;
+}
+
+/** The whole sidebar at `width`×`height`: Thinking, Summary and Tools with a divider between each, stacked or side by side. */
 export function render(frame: Frame, view: View, width: number, height: number): string[] {
-	if (width < 20 || height < MIN_BOX_ROWS * 2 + 3) return [truncate("Too small", width)];
 	const place = layout(width, height, view.sizes);
+	// Side by side each region needs a box's height; stacked, the pane holds three of them and two dividers.
+	if (width < 20 || height < (place.columns ? MIN_BOX_ROWS : MIN_BOX_ROWS * 3 + 2)) return [truncate("Too small", width)];
 	view.layout = place;
-	const parts = [thinking(frame, view, place.rects.thinking), summary(frame, view, place.rects.summary), tools(frame, view, place.rects.tools)];
-	if (!place.columns) return parts.flat();
-	return parts[0]!.map((_, row) => parts.map(part => part[row]).join(""));
+	const [thought, answered, called] = [thinking(frame, view, place.rects.thinking), summary(frame, view, place.rects.summary), tools(frame, view, place.rects.tools)];
+	if (!place.columns) return [...thought, divider(frame, view, 0, width), ...answered, divider(frame, view, 1, width), ...called];
+	const rule = (index: 0 | 1) => (view.dragging === index ? frame.theme.accent : frame.theme.dim) + "┃" + RESET;
+	return thought.map((row, i) => row + rule(0) + answered[i] + rule(1) + called[i]);
 }
 
 /**
@@ -289,9 +308,9 @@ export function mouse(view: View, button: number, x: number, y: number, press: b
 	const col = x - 1;
 	const row = y - 1;
 	const along = place.columns ? col : row;
-	const total = place.columns ? width : height;
-	const starts = REGIONS.map(region => (place.columns ? place.rects[region].x : place.rects[region].y));
-	const region = REGIONS.findLast((_, i) => along >= starts[i]!)!;
+	const room = (place.columns ? width : height) - 2;
+	const [first, second] = place.dividers;
+	const region: Region = along < first ? "thinking" : along < second ? "summary" : "tools";
 	if (button & 64) {
 		view.focus = region;
 		scroll(view, region, button & 1 ? WHEEL_ROWS : -WHEEL_ROWS);
@@ -303,14 +322,14 @@ export function mouse(view: View, button: number, x: number, y: number, press: b
 		return was;
 	}
 	if (button === 32 && view.dragging !== undefined) {
-		const end = (along + 1) / total;
-		if (view.dragging === 0) view.sizes = [end, view.sizes[0] + view.sizes[1] - end];
-		else view.sizes = [view.sizes[0], end - starts[1]! / total];
+		// The dragged divider moves to the pointer; the other one stays where it is.
+		if (view.dragging === 0) view.sizes = [along / room, (second - along - 1) / room];
+		else view.sizes = [view.sizes[0], (along - first - 1) / room];
 		return true;
 	}
 	if (button !== 0) return false;
 	view.focus = region;
-	const boundary = [starts[1]!, starts[2]!].findIndex(start => along === start - 1 || along === start);
+	const boundary = place.dividers.indexOf(along);
 	if (boundary !== -1) view.dragging = boundary as 0 | 1;
 	return true;
 }

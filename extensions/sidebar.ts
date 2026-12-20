@@ -228,11 +228,20 @@ function toolCard(theme: Palette, tool: Tool, width: number): string[] {
 
 function tools(frame: Frame, view: View, width: number, height: number): string[] {
 	const theme = frame.theme;
-	const lines = frame.tools.flatMap(tool => toolCard(theme, tool, width));
+	const lines: string[] = [];
+	const cardStarts = new Set<number>();
+	for (const tool of frame.tools) {
+		cardStarts.add(lines.length);
+		lines.push(...toolCard(theme, tool, width));
+	}
 	if (!lines.length) lines.push(`${theme.muted} No tool calls yet.${RESET}`);
 	view.viewport.tools = { total: lines.length, rows: height };
 	const start = view.scroll.tools.window(lines.length, height);
 	const shown = lines.slice(start, start + height);
+	// A card cut at the top shows as a pointer to what is above, not a stray border.
+	let cut = 0;
+	while (start > 0 && cut < shown.length && !cardStarts.has(start + cut)) cut++;
+	if (cut) shown.splice(0, cut, `${theme.muted}${truncate(` ↑ ${start + cut} more lines`, width)}${RESET}`, ...Array<string>(cut - 1).fill(""));
 	const below = lines.length - start - height;
 	if (below > 0) shown[height - 1] = `${theme.muted}${truncate(` ↓ ${below} more lines · End`, width)}${RESET}`;
 	while (shown.length < height) shown.push("");

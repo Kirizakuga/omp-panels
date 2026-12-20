@@ -111,7 +111,9 @@ export class Panels {
 				if (part.type === "text" && part.text) text.push(clean(part.text));
 				else if (part.type === "thinking") {
 					const id = `${key}:${i}`;
-					if (part.thinking && !part.narration) this.#thinking.set(id, clean(part.thinking));
+					// Trimmed: providers end blocks with blank lines that would fill the box's newest rows.
+					const thought = part.narration ? "" : clean(part.thinking ?? "").trim();
+					if (thought) this.#thinking.set(id, thought);
 					else this.#thinking.delete(id);
 				} else if (final && part.type === "toolCall" && part.id && part.name && !this.tools.has(part.id)) {
 					this.#tool(part.id, { name: clean(part.name), ...describe(part.arguments), state: "Called" });

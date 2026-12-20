@@ -47,6 +47,14 @@ test("thinking and tools scroll on their own and show what is out of view", () =
 	expect(plain(render(frame(14), view, 40, 30))[14]).toBe(lines[14]);
 });
 
+test("a tool card cut at the top of the list shows as a pointer, not a stray border", () => {
+	const view = createView();
+	// 12 cards of 3 rows in 16 rows: the window starts one row into a card.
+	const tools = plain(render(frame(), view, 40, 30)).slice(14);
+	expect(tools[0]).toBe(" ↑ 21 more lines");
+	expect(tools[1]).toContain("step 7");
+});
+
 test("the mouse scrolls the region under it, drags the boundary and picks tabs", () => {
 	const view = createView();
 	render(frame(), view, 40, 30);

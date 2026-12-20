@@ -55,6 +55,12 @@ test("streaming and replay agree on thinking, summary and tool cards", () => {
 	expect(live.summary).toBe("All tests pass.");
 });
 
+test("thinking blocks lose the trailing blank lines that would fill the box", () => {
+	const panels = new Panels();
+	panels.message({ role: "assistant", timestamp: 1, content: [{ type: "thinking", thinking: "First.\n\n" }, { type: "thinking", thinking: "\n\n" }, { type: "thinking", thinking: "Second.\n\n" }] }, true);
+	expect(panels.thinking).toBe("First.\n\nSecond.");
+});
+
 test("status tracks running tools and continued turns", () => {
 	const panels = new Panels();
 	panels.start();

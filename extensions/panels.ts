@@ -23,14 +23,22 @@ type Message = {
 type Call = { toolCallId: string; toolName: string; args?: unknown; intent?: string };
 export type Tool = { name: string; target?: string; intent?: string; state: "Called" | "Running" | "Done" | "Failed"; output?: string };
 
+/** One prompt and what came of it: the thinking while it ran and the summary once it ended. */
+export interface TurnSnapshot {
+	prompt: string;
+	thinking: string;
+	summary: string;
+}
+
 /** What the sidebar process draws; small enough to rewrite on every update. */
 export interface Snapshot {
 	working: boolean;
 	status?: string;
-	thinking: string;
-	summary: string;
+	turns: TurnSnapshot[];
 	tools: Tool[];
 }
+
+type Turn = { prompt: string; thinking: Map<string, string>; reply: string; summary: string };
 
 // Bounds keep each streaming update, each snapshot and each repaint cheap however long a session or tool runs.
 const TOOL_OUTPUT_CHARS = 16_384;
@@ -38,7 +46,11 @@ const TOOL_OUTPUT_LINES = 200;
 const TOOL_ENTRIES = 100;
 const SNAPSHOT_TOOLS = 30;
 const SNAPSHOT_OUTPUT_LINES = 8;
+const TURNS = 30;
+const PROMPT_CHARS = 120;
+// The current turn's thinking is kept longer than the history's.
 const SNAPSHOT_THINKING_CHARS = 8_000;
+const SNAPSHOT_PAST_THINKING_CHARS = 2_000;
 // Tool arguments that best name what a call works on, in order of preference.
 const TARGET_KEYS = ["path", "file_path", "command", "pattern", "query", "url", "uri"];
 
@@ -70,16 +82,26 @@ export class Panels {
 	/** Tool calls by call id, oldest first. */
 	readonly tools = new Map<string, Tool>();
 	working = false;
-	/** The last paragraph of the reply that ended the latest finished turn. */
-	summary = "";
-	/** Thinking of the current turn by message part. */
-	#thinking = new Map<string, string>();
-	#reply = "";
+	/** Prompts oldest first, each with its thinking by message part and, once it ended, its summary. */
+	#turns: Turn[] = [];
+	#started = new Set<string>();
 	#open = new Map<string, string>();
 	#seen = new Map<string, number>();
 
+	/** The current turn's thinking. */
 	get thinking(): string {
-		return [...this.#thinking.values()].join("\n\n");
+		return [...(this.#turns.at(-1)?.thinking.values() ?? [])].join("\n\n");
+	}
+
+	/** The latest summary: the last paragraph of the reply that ended the newest finished turn. */
+	get summary(): string {
+		return this.#turns.findLast(turn => turn.summary)?.summary ?? "";
+	}
+
+	/** The current turn; work before the first prompt (a resumed session's tail) gets one without a prompt. */
+	#turn(): Turn {
+		if (!this.#turns.length) this.#turns.push({ prompt: "", thinking: new Map(), reply: "", summary: "" });
+		return this.#turns.at(-1)!;
 	}
 
 	get progress(): string | undefined {
@@ -95,17 +117,23 @@ export class Panels {
 	end(willContinue?: boolean) {
 		if (willContinue) return;
 		this.working = false;
-		const last = this.#reply.split(/\n\s*\n/).map(paragraph => paragraph.trim()).filter(Boolean).at(-1);
-		if (last) this.summary = last;
+		const turn = this.#turns.at(-1);
+		const last = turn?.reply.split(/\n\s*\n/).map(paragraph => paragraph.trim()).filter(Boolean).at(-1);
+		if (turn && last) turn.summary = last;
 	}
 
 	message(message: Message, final: boolean) {
 		if (message.role === "user" && !message.synthetic) {
-			// A new prompt starts a new chain of thought.
-			this.#thinking.clear();
-			this.#reply = "";
+			// A new prompt starts a new turn; its message streams in once, so only the first event opens it.
+			const prompt = rawParts(message.content).map(clean).join(" ").trim().split("\n")[0]!.slice(0, PROMPT_CHARS);
+			const key = this.#key(message, final);
+			if (this.#started.has(key)) return;
+			this.#started.add(key);
+			this.#turns.push({ prompt, thinking: new Map(), reply: "", summary: "" });
+			if (this.#turns.length > TURNS) this.#turns.shift();
 		} else if (message.role === "assistant" && Array.isArray(message.content)) {
 			const key = this.#key(message, final);
+			const turn = this.#turn();
 			const text: string[] = [];
 			for (const [i, part] of (message.content as Part[]).entries()) {
 				if (part.type === "text" && part.text) text.push(clean(part.text));
@@ -113,13 +141,13 @@ export class Panels {
 					const id = `${key}:${i}`;
 					// Trimmed: providers end blocks with blank lines that would fill the box's newest rows.
 					const thought = part.narration ? "" : clean(part.thinking ?? "").trim();
-					if (thought) this.#thinking.set(id, thought);
-					else this.#thinking.delete(id);
+					if (thought) turn.thinking.set(id, thought);
+					else turn.thinking.delete(id);
 				} else if (final && part.type === "toolCall" && part.id && part.name && !this.tools.has(part.id)) {
 					this.#tool(part.id, { name: clean(part.name), ...describe(part.arguments), state: "Called" });
 				}
 			}
-			if (final && text.length) this.#reply = text.join("\n");
+			if (final && text.length) turn.reply = text.join("\n");
 		} else if (final && message.role === "toolResult" && message.toolCallId && message.toolName) {
 			const previous = this.tools.get(message.toolCallId);
 			if (previous?.state !== "Done" && previous?.state !== "Failed") {
@@ -157,12 +185,14 @@ export class Panels {
 	}
 
 	snapshot(): Snapshot {
-		const thinking = this.thinking;
 		return {
 			working: this.working,
 			status: this.progress,
-			thinking: thinking.length > SNAPSHOT_THINKING_CHARS ? thinking.slice(-SNAPSHOT_THINKING_CHARS) : thinking,
-			summary: this.summary,
+			turns: this.#turns.map((turn, i) => {
+				const thinking = [...turn.thinking.values()].join("\n\n");
+				const limit = i === this.#turns.length - 1 ? SNAPSHOT_THINKING_CHARS : SNAPSHOT_PAST_THINKING_CHARS;
+				return { prompt: turn.prompt, thinking: thinking.length > limit ? `…${thinking.slice(-limit)}` : thinking, summary: turn.summary };
+			}),
 			tools: [...this.tools.values()].slice(-SNAPSHOT_TOOLS).map(tool => ({
 				...tool,
 				output: tool.output?.split("\n").slice(-SNAPSHOT_OUTPUT_LINES).join("\n"),

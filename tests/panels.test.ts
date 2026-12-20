@@ -50,9 +50,28 @@ test("streaming and replay agree on thinking, summary and tool cards", () => {
 	replay.end();
 	expect(replay.snapshot()).toEqual(live.snapshot());
 
+	live.message({ role: "user", timestamp: 4, content: "Next" }, false);
 	live.message({ role: "user", timestamp: 4, content: "Next" }, true);
 	expect(live.thinking).toBe("");
 	expect(live.summary).toBe("All tests pass.");
+	expect(live.snapshot().turns).toEqual([
+		{ prompt: "Fix the parser", thinking: "Look at the tokenizer first.", summary: "All tests pass." },
+		{ prompt: "Next", thinking: "", summary: "" },
+	]);
+});
+
+test("history keeps each turn's thinking and summary, the newest thirty", () => {
+	const panels = new Panels();
+	for (let i = 0; i < 32; i++) {
+		panels.message({ role: "user", timestamp: i * 2, content: `prompt ${i}\nsecond line` }, true);
+		panels.start();
+		panels.message({ role: "assistant", timestamp: i * 2 + 1, content: [{ type: "thinking", thinking: `thought ${i}` }, { type: "text", text: `answer ${i}` }] }, true);
+		panels.end();
+	}
+	const turns = panels.snapshot().turns;
+	expect(turns.length).toBe(30);
+	expect(turns[0]).toEqual({ prompt: "prompt 2", thinking: "thought 2", summary: "answer 2" });
+	expect(turns.at(-1)).toEqual({ prompt: "prompt 31", thinking: "thought 31", summary: "answer 31" });
 });
 
 test("thinking blocks lose the trailing blank lines that would fill the box", () => {
@@ -91,9 +110,12 @@ test("snapshots stay small however much a session produced", () => {
 	panels.message({ role: "assistant", timestamp: 1, content: [{ type: "thinking", thinking: `start ${"x".repeat(20_000)} end` }] }, true);
 	const output = Array.from({ length: 50 }, (_, i) => `line ${i}`).join("\n");
 	for (let i = 0; i < 40; i++) panels.toolEnd({ toolCallId: `t${i}`, toolName: "bash", result: output });
+	panels.message({ role: "user", timestamp: 2, content: "next" }, true);
+	panels.message({ role: "assistant", timestamp: 3, content: [{ type: "thinking", thinking: `now ${"y".repeat(20_000)} end` }] }, true);
 	const snapshot = panels.snapshot();
-	expect(snapshot.thinking.length).toBe(8_000);
-	expect(snapshot.thinking.endsWith(" end")).toBe(true);
+	expect(snapshot.turns[0]!.thinking.length).toBe(2_001);
+	expect(snapshot.turns[1]!.thinking.length).toBe(8_001);
+	expect(snapshot.turns[1]!.thinking.endsWith(" end")).toBe(true);
 	expect(snapshot.tools.length).toBe(30);
 	expect(snapshot.tools[0]!.output!.split("\n")).toEqual(Array.from({ length: 8 }, (_, i) => `line ${42 + i}`));
 });

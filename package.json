@@ -1,7 +1,7 @@
 {
   "name": "omp-panels",
   "version": "0.1.0",
-  "description": "Three-pane chat, reasoning summaries and tool results for Oh My Pi.",
+  "description": "A Reasoning and Tools panel above the Oh My Pi composer.",
   "type": "module",
   "keywords": ["oh-my-pi", "omp", "omp-plugin"],
   "files": ["extensions"],

@@ -306,16 +306,25 @@ if (import.meta.main) {
 	let mtime = 0;
 	let manual = false;
 	let working: boolean | undefined;
+	// Queried on every poll: on Windows the cached size and the resize event can miss a pane resize.
+	let [columns, rows] = out.getWindowSize();
 
 	const exit = () => {
-		out.write("\x1b[?1002l\x1b[?1006l\x1b[?25h\x1b[?1049l");
+		out.write("\x1b[?1002l\x1b[?1006l\x1b[?7h\x1b[?25h\x1b[?1049l");
 		rmSync(path, { force: true });
 		process.exit(0);
 	};
 	const draw = () => {
-		if (frame) out.write(`\x1b[H${render(frame, view, out.columns, out.rows).map(line => `${line}\x1b[K`).join("\r\n")}\x1b[J`);
+		// Rows are padded rather than ended with an erase-line: after a full-width row the cursor sits on the
+		// last cell, so an erase-line there wipes the right border.
+		if (frame) out.write(`\x1b[H${render(frame, view, columns, rows).map(line => line + " ".repeat(Math.max(0, columns - Bun.stringWidth(line)))).join("\r\n")}\x1b[J`);
 	};
 	const poll = () => {
+		const [nowColumns, nowRows] = out.getWindowSize();
+		if (nowColumns !== columns || nowRows !== rows) {
+			[columns, rows] = [nowColumns, nowRows];
+			draw();
+		}
 		let changed: number;
 		try {
 			changed = statSync(path).mtimeMs;
@@ -362,7 +371,8 @@ if (import.meta.main) {
 		"\x03": exit,
 	};
 
-	out.write("\x1b[?1049h\x1b[?25l\x1b[?1002h\x1b[?1006h");
+	// Autowrap off: a row that is too wide for the pane is clipped instead of wrapping and scrolling the frame.
+	out.write("\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1002h\x1b[?1006h");
 	process.title = "omp-panels";
 	process.stdin.setRawMode(true);
 	process.stdin.resume();
@@ -370,7 +380,7 @@ if (import.meta.main) {
 		let changed = false;
 		for (const [token, button, x, y, kind] of data.toString().matchAll(/\x1b\[<(\d+);(\d+);(\d+)([Mm])|\x1b\[[0-9;]*[A-Za-z~]|[\s\S]/g)) {
 			if (button !== undefined) {
-				const result = mouse(view, Number(button), Number(x), Number(y), kind === "M", out.columns, out.rows);
+				const result = mouse(view, Number(button), Number(x), Number(y), kind === "M", columns, rows);
 				if (result.picked) manual = true;
 				changed ||= result.changed;
 			} else if (keys[token]) {
@@ -380,7 +390,10 @@ if (import.meta.main) {
 		}
 		if (changed) draw();
 	});
-	out.on("resize", draw);
+	out.on("resize", () => {
+		[columns, rows] = out.getWindowSize();
+		draw();
+	});
 	setInterval(poll, POLL_MS);
 	setInterval(() => {
 		if (!frame) return;

@@ -1,6 +1,6 @@
 # omp-panels
 
-A sidebar for [Oh My Pi](https://github.com/can1357/oh-my-pi) that shows the agent's **Thinking**, a **Summary** of each finished prompt, and its **Tool** calls in a Windows Terminal pane next to omp.
+A sidebar for [Oh My Pi](https://github.com/can1357/oh-my-pi) that shows the agent's **Thinking**, a **Summary** of each finished prompt, and its **Tool** calls in a terminal pane next to omp.
 
 ```
 ╭─ Thinking ───────────────────────────────╮
@@ -24,7 +24,18 @@ A sidebar for [Oh My Pi](https://github.com/can1357/oh-my-pi) that shows the age
 ## Requirements
 
 - Oh My Pi 19.8 or newer (below 20)
-- Windows Terminal: the sidebar runs in a split pane
+- A terminal that can split panes from the command line, for the sidebar to open next to omp:
+
+| Terminal | Notes |
+|---|---|
+| tmux | Any terminal; checked first, so tmux inside another terminal splits the tmux window |
+| Zellij | The size option is ignored; Zellij picks the size |
+| herdr | The sidebar's pane closes with it |
+| Windows Terminal | |
+| WezTerm | |
+| kitty | Needs `allow_remote_control yes` in `kitty.conf`; placement follows the `splits` layout |
+
+In any other terminal on Windows, such as VS Code's, the sidebar opens in a console window of its own. On macOS and Linux, `/panels` shows a command instead. Run it in a second terminal window or pane to open the sidebar there.
 
 ## Install
 
@@ -67,7 +78,7 @@ Click into the sidebar pane to use the keys.
 | `[` `]` | Shrinks or grows the active box; `0` resets |
 | `q` | Closes the sidebar |
 
-Windows Terminal resizes the pane itself with **Alt+Shift+arrows**.
+To resize the pane itself, use your terminal's own keys, for example **Alt+Shift+arrows** in Windows Terminal.
 
 ## Keeping omp's chat uncluttered
 
@@ -81,7 +92,7 @@ display:
 
 ## How it works
 
-The extension listens to omp's message and tool events and writes a small state file to `%TEMP%\omp-panels`. `/panels` opens a Windows Terminal split pane running `extensions/sidebar.ts`, which redraws when that file changes. It makes no model calls and adds nothing to the model's prompt. The sidebar exits when you close it, when omp exits, or when its pane is closed.
+The extension listens to omp's message and tool events and writes a small state file to `omp-panels` in the system temp folder. `/panels` splits omp's pane through the terminal's command line (`tmux`, `zellij`, `herdr`, `wt.exe`, `wezterm cli` or `kitty @`). The new pane runs `extensions/sidebar.ts`, which redraws when that file changes. It makes no model calls and adds nothing to the model's prompt. The sidebar exits when you close it, when omp exits, or when its pane is closed.
 
 ## Development
 

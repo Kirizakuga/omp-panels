@@ -1,5 +1,5 @@
 /**
- * The sidebar: a separate process in a Windows Terminal pane beside or below omp. It redraws whenever
+ * The sidebar: a separate process in a terminal pane beside or below omp. It redraws whenever
  * the extension rewrites the state file and exits when the extension closes it or omp goes away.
  * Run as `BUN_BE_BUN=1 omp sidebar.ts <state.json>`.
  */

@@ -1,7 +1,7 @@
 {
   "name": "omp-panels",
   "version": "0.1.0",
-  "description": "A Thinking, Summary and Tools sidebar for Oh My Pi in Windows Terminal.",
+  "description": "A Thinking, Summary and Tools sidebar for Oh My Pi in a terminal split pane.",
   "type": "module",
   "keywords": ["oh-my-pi", "omp", "omp-plugin"],
   "files": ["extensions"],

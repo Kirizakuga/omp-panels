@@ -1,11 +1,12 @@
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext, ExtensionTheme } from "@oh-my-pi/pi-coding-agent";
 import { Panels } from "./panels";
 import type { Frame, Palette } from "./sidebar";
+import { commandLine, HERDR_PANE_MARKER, type Split, split } from "./terminal";
 
 const DIR = join(tmpdir(), "omp-panels");
 const SIDEBAR = fileURLToPath(new URL("./sidebar.ts", import.meta.url));
@@ -13,8 +14,7 @@ const SIDEBAR = fileURLToPath(new URL("./sidebar.ts", import.meta.url));
 const DEFAULT_PANE_PERCENT = 30;
 const USAGE = "Usage: /panels [-v | -h] [size%], e.g. /panels -h 40";
 const WRITE_DELAY_MS = 80;
-// Windows Terminal focuses a new pane; hand focus back to omp once it exists.
-const REFOCUS_DELAY_MS = 400;
+const WINDOWS = process.platform === "win32";
 
 function palette(theme: ExtensionTheme): Palette {
 	const sgr = (color: string) => (theme.has(color) ? theme.fgSgr(color) : "");
@@ -24,10 +24,48 @@ function palette(theme: ExtensionTheme): Palette {
 	};
 }
 
-function launch(args: string[], ctx: ExtensionContext) {
-	spawn("wt.exe", args, { detached: true, stdio: "ignore" })
-		.on("error", error => ctx.ui.notify(`Panels: could not run Windows Terminal: ${error.message}`, "error"))
-		.unref();
+/** Writes the script that runs the sidebar on a state file; returns the command that runs it. */
+function launcher(state: string): string[] {
+	mkdirSync(DIR, { recursive: true });
+	if (WINDOWS) {
+		const path = join(DIR, "sidebar.cmd");
+		// A herdr pane opened for the sidebar holds a shell; close the pane with the sidebar.
+		const herdr = `if defined ${HERDR_PANE_MARKER} "%HERDR_BIN_PATH%" pane close %HERDR_PANE_ID% >nul 2>&1`;
+		writeFileSync(path, `@echo off\r\nset BUN_BE_BUN=1\r\n"${process.execPath}" "${SIDEBAR}" %1\r\n${herdr}\r\n`);
+		return ["cmd", "/c", path, state];
+	}
+	const path = join(DIR, "sidebar.sh");
+	const quote = (text: string) => `'${text.replaceAll("'", `'\\''`)}'`;
+	const herdr = `[ -n "$${HERDR_PANE_MARKER}" ] && "$HERDR_BIN_PATH" pane close "$HERDR_PANE_ID" >/dev/null 2>&1`;
+	writeFileSync(path, `#!/bin/sh\nBUN_BE_BUN=1 ${quote(process.execPath)} ${quote(SIDEBAR)} "$1"\n${herdr}\nexit 0\n`);
+	chmodSync(path, 0o755);
+	return ["sh", path, state];
+}
+
+/** Runs the split's steps in order, each given the previous one's stdout; resolves to an error message when a required step fails. */
+async function launch({ terminal, steps }: Split): Promise<string | undefined> {
+	let previous = "";
+	for (const { argv: step, delay, optional, window } of steps) {
+		if (delay) await Bun.sleep(delay);
+		let argv: string[];
+		try {
+			argv = typeof step === "function" ? step(previous) : step;
+		} catch (error) {
+			return `unexpected reply from ${terminal}: ${(error as Error).message}`;
+		}
+		const { promise, resolve } = Promise.withResolvers<string | undefined>();
+		let stdout = "";
+		let stderr = "";
+		const child = spawn(argv[0]!, argv.slice(1), window ? { stdio: "ignore" } : { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+		child.stdout?.on("data", (data: Buffer) => (stdout += data));
+		child.stderr?.on("data", (data: Buffer) => (stderr += data));
+		child
+			.on("error", error => resolve(`could not run ${terminal}: ${error.message}`))
+			.on("close", code => resolve(code ? `${argv.slice(0, 3).join(" ")} exited with ${code}${stderr.trim() ? `: ${stderr.trim()}` : ""}` : undefined));
+		const failure = await promise;
+		if (failure && !optional) return failure;
+		previous = stdout;
+	}
 }
 
 export default function extension(pi: ExtensionAPI) {
@@ -108,19 +146,24 @@ export default function extension(pi: ExtensionAPI) {
 				// Plain /panels closes; with options it reopens the sidebar where they say.
 				if (!tokens.length) return;
 			}
-			if (!process.env.WT_SESSION) {
-				ctx.ui.notify("Panels: the sidebar needs Windows Terminal.", "error");
-				return;
-			}
-			mkdirSync(DIR, { recursive: true });
-			const launcher = join(DIR, "sidebar.cmd");
-			writeFileSync(launcher, `@echo off\r\nset BUN_BE_BUN=1\r\n"${process.execPath}" "${SIDEBAR}" %1\r\n`);
 			// A fresh file per opening, so a closing sidebar never deletes the next one's state.
 			open = { state: join(DIR, `${process.pid}-${++opened}.json`), theme: palette(ctx.ui.theme) };
 			load(ctx);
 			write();
-			launch(["-w", "0", "split-pane", below ? "-H" : "-V", "-s", String(percent / 100), "--title", "omp-panels", "cmd", "/c", launcher, open.state], ctx);
-			setTimeout(() => launch(["-w", "0", "move-focus", below ? "up" : "left"], ctx), REFOCUS_DELAY_MS);
+			const { state } = open;
+			const command = launcher(state);
+			const pane = split(process.env, { below, percent }, command, WINDOWS);
+			if (!pane) {
+				// No pane this terminal can split: the sidebar runs in any other terminal instead.
+				ctx.ui.notify(`Panels: run this in another terminal or pane: ${commandLine(command, WINDOWS)}`, "info");
+				return;
+			}
+			const failure = await launch(pane);
+			if (failure) {
+				if (open?.state === state) close();
+				rmSync(state, { force: true });
+				ctx.ui.notify(`Panels: ${failure}`, "error");
+			} else if (pane.note) ctx.ui.notify(`Panels: ${pane.note}`, "info");
 		},
 	});
 }
